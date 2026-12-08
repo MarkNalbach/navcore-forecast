@@ -30,10 +30,11 @@ def fetch(url: str, timeout: float) -> bytes | None:
             with urllib.request.urlopen(req, timeout=timeout) as res:
                 return res.read()
         except urllib.error.HTTPError as e:
+            print(f'{url}: HTTP {e.code}')
             if e.code < 500 and e.code != 429:
                 return None
-        except Exception:
-            pass
+        except Exception as e:
+            print(f'{url}: {type(e).__name__}: {e}')
         time.sleep(2 * (attempt + 1))
     return None
 
@@ -111,6 +112,9 @@ def main(argv: list[str]) -> int:
         f"NWS forecast issued {first.get('issued') or '—'}; wave model run {first.get('glwuCycle') or 'not available'}.",
         '', *rows, '',
     ])
+    problems = results[0].get('problems', []) if results else []
+    if problems:
+        text += '\n**Problems**\n\n' + '\n'.join(f'- {p}' for p in problems[:40]) + '\n'
     print(text)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:

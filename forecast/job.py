@@ -292,7 +292,8 @@ Fetch = Callable[[str, float], bytes | None]   # url, timeout seconds -> body, o
 
 
 def is_grib(data: bytes | None) -> bool:
-    return bool(data) and data[:4] == b'GRIB'
+    """GRIB data, possibly behind a WMO bulletin header (the NWS files have one per message)."""
+    return bool(data) and b'GRIB' in data[:4096]
 
 
 def latest_glwu(fetch: Fetch, now_ms: int, log) -> tuple[bytes | None, str | None]:
@@ -338,6 +339,10 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
                 except Exception as e:  # a damaged file shouldn't stop the others
                     problems.append(f'NDFD {sector} {period} {element}: {e}')
 
+    for key, fs in ndfd.items():
+        if fs:
+            log(f'NDFD {key}: {len(fs)} fields, units {sorted({f.units for f in fs})}')
+
     # 2. GLWU wave period and direction (one file, all lakes).
     glwu_data, glwu_cycle = latest_glwu(fetch, now_ms, log)
     glwu: dict[str, list[Field]] = {'period': [], 'waveFrom': []}
@@ -378,7 +383,10 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
         arrays['waveFrom'][no_wave] = np.nan
         for k, s in list(series.items()) + [('period', per), ('waveFrom', dirn)]:
             if s.unknown_units:
-                log(f'{lat.region} {k}: unknown units {sorted(s.unknown_units)}, left out')
+                msg = f'{k}: unknown units {sorted(s.unknown_units)}, left out'
+                if msg not in problems:
+                    problems.append(msg)
+                    log(msg)
 
         # Water temperature: reuse the last one for 12 h, then ask again.
         prev = gunzip_json(get_previous(lat.region))
@@ -409,5 +417,5 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
             'issued': iso(issued) if issued else None, 'glwuCycle': glwu_cycle,
             'temp': (temp or {}).get('source', 'GLSEA') if temp else None,
         }
-        results.append({'region': lat.region, 'file': file, 'summary': summary})
+        results.append({'region': lat.region, 'file': file, 'summary': summary, 'problems': problems})
     return results

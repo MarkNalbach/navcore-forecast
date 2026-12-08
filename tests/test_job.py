@@ -91,6 +91,10 @@ def build_files(include_glwu=True, filler_zero_green_bay=True, wave_units='m'):
         files[job.ndfd_url('crgrlake', 'VP.001-003', element)] = msgs
 
     ndfd('wspd', (0, 2, 1), wind_kt_at)
+    # The NWS files carry a WMO bulletin header in front of each GRIB message.
+    k = job.ndfd_url('crgrlake', 'VP.001-003', 'wspd')
+    files[k] = b''.join(b'\x01\r\r\n123\r\r\nYCUZ98 KWBN 081448\r\r\n' + b'GRIB' + m
+                        for m in files[k].split(b'GRIB')[1:])
     ndfd('wgust', (0, 2, 22), lambda a, b, t: wind_kt_at(a, b, t) + 3)
     ndfd('wdir', (0, 2, 0), lambda a, b, t: 350.0 if b < -87 else 10.0)
 
