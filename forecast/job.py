@@ -38,14 +38,17 @@ FORECAST_HOURS = 168
 MAX_HOLD_HOURS = 6
 #: Hours before NDFD's first forecast time that may use that first value.
 LEAD_IN_HOURS = 1
-#: Match a lake sample point to a grid point at most this far away (grids are 2.5 km).
+#: Match a lake sample point to a grid point at most this far away: at least
+#: this, and at least 0.75 grid spacings (just over half a cell's diagonal).
 MAX_MATCH_KM = 3.0
 #: Reuse the last water temperature for this long before asking again.
 TEMP_REFRESH_HOURS = 12
 TEMP_KEEP_HOURS = 72
 
 NDFD_BASE = 'https://tgftp.nws.noaa.gov/SL.us008001/ST.opnl/DF.gr2/DC.ndfd'
-NDFD_SECTORS = ['crgrlake', 'ergrlake']          # Central and Eastern Great Lakes
+#: The whole-country grid covers every lake; the Great Lakes sectors are the
+#: fallback if a CONUS file can't be downloaded (they don't reach western Superior).
+NDFD_SOURCES = [['conus'], ['crgrlake', 'ergrlake']]
 NDFD_PERIODS = ['VP.001-003', 'VP.004-007']      # days 1-3, days 4-7
 NDFD_ELEMENTS = {'wind': 'wspd', 'gust': 'wgust', 'windFrom': 'wdir', 'wave': 'waveh'}
 
@@ -105,17 +108,18 @@ def load_lattices(path: str) -> list[Lattice]:
 # ---------------------------------------------------------------- sampling
 
 class Sampler:
-    """Values of grid fields at the lake sample points (nearest grid point with data)."""
+    """Values of grid fields at one lake's sample points (nearest grid point with data)."""
 
     def __init__(self, grids: dict[str, Grid], points: list[tuple[float, float]]):
         self.grids = grids
         self.points = points
         self._idx: dict[str, list[list[int]]] = {}
 
-    def at_points(self, f: Field) -> np.ndarray:
-        idx = self._idx.get(f.grid_key)
+    def _index(self, key: str) -> list[list[int]]:
+        idx = self._idx.get(key)
         if idx is None:
-            g = self.grids[f.grid_key]
+            g = self.grids[key]
+            max_km = max(MAX_MATCH_KM, 0.75 * g.dx_km)
             # Search only the grid points near this lake (grids cover far more).
             la = np.array([p[0] for p in self.points]); lo = np.array([p[1] for p in self.points])
             near = np.nonzero((g.lats >= la.min() - 0.1) & (g.lats <= la.max() + 0.1)
@@ -124,12 +128,15 @@ class Sampler:
                 idx = [[] for _ in self.points]
             else:
                 sub = Grid(g.lats[near], g.lons[near])
-                idx = [[int(near[i]) for i in nearest_index(sub, a, b, MAX_MATCH_KM)] for a, b in self.points]
-            self._idx[f.grid_key] = idx
+                idx = [[int(near[i]) for i in nearest_index(sub, a, b, max_km)] for a, b in self.points]
+            self._idx[key] = idx
+        return idx
+
+    def sample(self, key: str, values: np.ndarray) -> np.ndarray:
         out = np.full(len(self.points), np.nan)
-        for p, cands in enumerate(idx):
+        for p, cands in enumerate(self._index(key)):
             for i in cands:
-                v = f.values[i]
+                v = values[i]
                 if not math.isnan(v):
                     out[p] = v
                     break
@@ -159,7 +166,7 @@ class Series:
     unknown_units: set = field(default_factory=set)
 
 
-def merge_series(fields: Iterable[Field], sampler: Sampler, quantity: str) -> Series:
+def merge_series(fields: Iterable[Field], lake: int, quantity: str) -> Series:
     """
     Fields of one element from any sectors and periods. For each forecast time,
     a point takes the first sector that has a value there (sectors overlap).
@@ -171,7 +178,7 @@ def merge_series(fields: Iterable[Field], sampler: Sampler, quantity: str) -> Se
         if k is None:
             s.unknown_units.add(f.units)
             continue
-        vals = sampler.at_points(f) * k
+        vals = f.values[lake] * k
         cur = by_time.get(f.valid_ms)
         if cur is None:
             by_time[f.valid_ms] = vals
@@ -323,59 +330,79 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
     start_ms = (now_ms // HOUR_MS) * HOUR_MS
     grids: dict[str, Grid] = {}
 
-    # 1. NDFD: 2 sectors x 2 periods x 4 elements = 16 small files.
+    samplers = [Sampler(grids, [lat.coordinate(c) for c in lat.cells]) for lat in lattices]
+
+    def sample(key, values):
+        return [sm.sample(key, values) for sm in samplers]
+
+    # 1. NDFD: 4 elements x 2 periods, from the CONUS grid (or the two Great Lakes sectors).
     ndfd: dict[str, list[Field]] = {k: [] for k in NDFD_ELEMENTS}
     problems: list[str] = []
+    details: list[str] = []
     for key, element in NDFD_ELEMENTS.items():
-        for sector in NDFD_SECTORS:
-            for period in NDFD_PERIODS:
-                url = ndfd_url(sector, period, element)
-                data = fetch(url, 60)
-                if not is_grib(data):
-                    problems.append(f'NDFD {sector} {period} {element}: not downloaded')
-                    continue
-                try:
-                    ndfd[key].extend(read_fields(data, grids))
-                except Exception as e:  # a damaged file shouldn't stop the others
-                    problems.append(f'NDFD {sector} {period} {element}: {e}')
-
-    for key, fs in ndfd.items():
-        if fs:
-            log(f'NDFD {key}: {len(fs)} fields, units {sorted({f.units for f in fs})}')
+        for period in NDFD_PERIODS:
+            got = False
+            for group in NDFD_SOURCES:
+                for sector in group:
+                    url = ndfd_url(sector, period, element)
+                    data = fetch(url, 180)
+                    if not is_grib(data):
+                        details.append(f'NDFD {sector} {period} {element}: not on the server')
+                        continue
+                    try:
+                        fs = read_fields(data, grids, sample)
+                        ndfd[key].extend(fs)
+                        got = True
+                        details.append(f'NDFD {sector} {period} {element}: {len(fs)} times, {len(data) // 1024} KB, '
+                                       f'units {sorted({f.units for f in fs})}')
+                    except Exception as e:  # a damaged file shouldn't stop the others
+                        problems.append(f'NDFD {sector} {period} {element}: {e}')
+                    del data
+                if got:
+                    break
+            # NOAA posts gusts for days 1-3 only; anything else missing is a problem.
+            if not got and not (element == 'wgust' and period != NDFD_PERIODS[0]):
+                problems.append(f'NDFD {period} {element}: not downloaded')
 
     # 2. GLWU wave period and direction (one file, all lakes).
     glwu_data, glwu_cycle = latest_glwu(fetch, now_ms, log)
+    has_glwu = bool(glwu_data)
     glwu: dict[str, list[Field]] = {'period': [], 'waveFrom': []}
     if glwu_data:
         try:
-            for f in read_fields(glwu_data, grids):
+            for f in read_fields(glwu_data, grids, sample):
                 # GRIB2 table 4.2-10-0: 10/0/11 primary wave mean period, 10/0/10 primary wave direction.
                 if f.param == (10, 0, 11):
                     glwu['period'].append(f)
                 elif f.param == (10, 0, 10):
                     glwu['waveFrom'].append(f)
+            details.append(f'GLWU {glwu_cycle}: {len(glwu_data) // 1024} KB, {len(glwu["period"])} period and '
+                           f'{len(glwu["waveFrom"])} direction times')
         except Exception as e:
             problems.append(f'GLWU: {e}')
     else:
         problems.append('GLWU: no cycle available (wave period and direction left out)')
-    for p in problems:
+    glwu_data = None
+    for g in grids.values():
+        details.append(f'grid {"x".join(map(str, g.shape))}, {g.dx_km:.2f} km, lat {g.lat_min:.2f}..{g.lat_max:.2f}, '
+                       f'lon {g.lon_min:.2f}..{g.lon_max:.2f}')
+    for p in problems + details:
         log(p)
 
     results = []
-    for lat in lattices:
-        points = [lat.coordinate(c) for c in lat.cells]
-        sampler = Sampler(grids, points)
+    for li, lat in enumerate(lattices):
+        points = samplers[li].points
         n = len(points)
         series = {
-            'wind': merge_series(ndfd['wind'], sampler, 'knots'),
-            'gust': merge_series(ndfd['gust'], sampler, 'knots'),
-            'windFrom': merge_series(ndfd['windFrom'], sampler, 'degrees'),
-            'wave': merge_series(ndfd['wave'], sampler, 'feet'),
+            'wind': merge_series(ndfd['wind'], li, 'knots'),
+            'gust': merge_series(ndfd['gust'], li, 'knots'),
+            'windFrom': merge_series(ndfd['windFrom'], li, 'degrees'),
+            'wave': merge_series(ndfd['wave'], li, 'feet'),
         }
         arrays = {k: hourly_held(s, start_ms, FORECAST_HOURS, n) for k, s in series.items()}
         arrays['wave'] = drop_filler_waves(arrays['wave'])
-        per = merge_series(glwu['period'], sampler, 'seconds')
-        dirn = merge_series(glwu['waveFrom'], sampler, 'degrees')
+        per = merge_series(glwu['period'], li, 'seconds')
+        dirn = merge_series(glwu['waveFrom'], li, 'degrees')
         no_wave = np.isnan(arrays['wave'])
         arrays['period'] = hourly_exact(per, start_ms, FORECAST_HOURS, n)
         arrays['waveFrom'] = hourly_exact(dirn, start_ms, FORECAST_HOURS, n)
@@ -402,7 +429,7 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
 
         issued = series['wind'].issued_ms
         has_wind = any(not np.all(np.isnan(arrays['wind'][p])) for p in range(n))
-        file = build_file(lat, start_ms, now_ms, arrays, issued, temp, bool(glwu_data)) if has_wind else None
+        file = build_file(lat, start_ms, now_ms, arrays, issued, temp, has_glwu) if has_wind else None
         if file is not None:
             file['tempFetchedAt'] = temp_at
         def count(a):
@@ -416,6 +443,7 @@ def run(lattices: list[Lattice], fetch: Fetch, get_previous: Callable[[str], byt
             'lastWindHour': last_hour(arrays['wind']), 'lastWaveHour': last_hour(arrays['wave']),
             'issued': iso(issued) if issued else None, 'glwuCycle': glwu_cycle,
             'temp': (temp or {}).get('source', 'GLSEA') if temp else None,
+            'noWind': [points[p] for p in range(n) if np.all(np.isnan(arrays['wind'][p]))],
         }
-        results.append({'region': lat.region, 'file': file, 'summary': summary, 'problems': problems})
+        results.append({'region': lat.region, 'file': file, 'summary': summary, 'problems': problems, 'details': details})
     return results

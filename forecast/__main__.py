@@ -115,6 +115,13 @@ def main(argv: list[str]) -> int:
     problems = results[0].get('problems', []) if results else []
     if problems:
         text += '\n**Problems**\n\n' + '\n'.join(f'- {p}' for p in problems[:40]) + '\n'
+    gaps = [f"- {r['region']}: " + ', '.join(f'{a:.2f},{b:.2f}' for a, b in r['summary']['noWind'][:25])
+            + (' …' if len(r['summary']['noWind']) > 25 else '') for r in results if r['summary']['noWind']]
+    if gaps:
+        text += '\n**Points with no wind forecast**\n\n' + '\n'.join(gaps) + '\n'
+    details = results[0].get('details', []) if results else []
+    if details:
+        text += '\n<details><summary>Details</summary>\n\n' + '\n'.join(f'- {d}' for d in details) + '\n</details>\n'
     print(text)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:

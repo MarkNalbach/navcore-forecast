@@ -25,7 +25,7 @@ class Field:
     short_name: str
     param: tuple         # (discipline, parameterCategory, parameterNumber)
     units: str
-    values: np.ndarray   # float64, NaN = no data (land, outside the sector, not forecast)
+    values: object       # the grid's values (NaN = no data), or what `sample` made of them
     grid_key: str
 
 
@@ -33,6 +33,8 @@ class Field:
 class Grid:
     lats: np.ndarray
     lons: np.ndarray
+    dx_km: float = 2.5
+    shape: tuple = ()
     lat_min: float = field(init=False)
     lat_max: float = field(init=False)
     lon_min: float = field(init=False)
@@ -51,8 +53,12 @@ def _ms(date: int, time: int) -> int:
     return calendar.timegm((y, mo, d, h, mi, 0)) * 1000
 
 
-def read_fields(data: bytes, grids: dict[str, Grid]) -> list[Field]:
-    """All messages in a GRIB2 file. New grids are added to `grids`."""
+def read_fields(data: bytes, grids: dict[str, Grid], sample=None) -> list[Field]:
+    """
+    All messages in a GRIB2 file. New grids are added to `grids`. With `sample`
+    (grid_key, values -> anything), each field keeps only what sample returns,
+    so a big grid's values aren't all held in memory at once.
+    """
     out: list[Field] = []
     pos = 0
     while True:
@@ -73,7 +79,18 @@ def read_fields(data: bytes, grids: dict[str, Grid]) -> list[Field]:
                 lats = eccodes.codes_get_array(gid, 'latitudes').astype(np.float64)
                 lons = eccodes.codes_get_array(gid, 'longitudes').astype(np.float64)
                 lons = np.where(lons > 180.0, lons - 360.0, lons)
-                grids[lon_lat_key] = Grid(lats, lons)
+                try:
+                    dx_km = float(eccodes.codes_get(gid, 'DxInMetres')) / 1000.0
+                except Exception:
+                    try:
+                        dx_km = float(eccodes.codes_get(gid, 'iDirectionIncrementInDegrees')) * 111.0
+                    except Exception:
+                        dx_km = 2.5
+                try:
+                    shape = (int(eccodes.codes_get(gid, 'Nx')), int(eccodes.codes_get(gid, 'Ny')))
+                except Exception:
+                    shape = (lats.size,)
+                grids[lon_lat_key] = Grid(lats, lons, dx_km, shape)
             eccodes.codes_set(gid, 'missingValue', MISSING)
             vals = eccodes.codes_get_values(gid).astype(np.float64)
             vals[vals >= MISSING * 0.99] = np.nan
@@ -84,7 +101,7 @@ def read_fields(data: bytes, grids: dict[str, Grid]) -> list[Field]:
                 param=(eccodes.codes_get(gid, 'discipline'), eccodes.codes_get(gid, 'parameterCategory'),
                        eccodes.codes_get(gid, 'parameterNumber')),
                 units=str(eccodes.codes_get(gid, 'units')),
-                values=vals,
+                values=sample(lon_lat_key, vals) if sample else vals,
                 grid_key=lon_lat_key,
             ))
         finally:

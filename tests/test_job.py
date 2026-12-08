@@ -25,7 +25,7 @@ NOW = calendar.timegm((2026, 12, 8, 15, 23, 0)) * 1000       # 15:23 UTC
 ISSUED = calendar.timegm((2026, 12, 8, 14, 0, 0)) * 1000
 
 
-def lambert(values_fn, valid_ms, ref_ms, param, units_hint, lat1=41.0, lon1=-89.0, nx=230, ny=260, missing_fn=None):
+def lambert(values_fn, valid_ms, ref_ms, param, units_hint, lat1=41.0, lon1=-89.0, nx=230, ny=260, missing_fn=None, dx=2539.703):
     """One GRIB2 message on a 2.5 km Lambert grid (NDFD-like: LoV -95, Latin 25)."""
     gid = eccodes.codes_grib_new_from_samples('GRIB2')
     try:
@@ -34,7 +34,7 @@ def lambert(values_fn, valid_ms, ref_ms, param, units_hint, lat1=41.0, lon1=-89.
         for k, v in [('Nx', nx), ('Ny', ny), ('latitudeOfFirstGridPointInDegrees', lat1),
                      ('longitudeOfFirstGridPointInDegrees', lon1 % 360), ('LaDInDegrees', 25.0),
                      ('LoVInDegrees', 265.0), ('Latin1InDegrees', 25.0), ('Latin2InDegrees', 25.0),
-                     ('DxInMetres', 2539.703), ('DyInMetres', 2539.703),
+                     ('DxInMetres', dx), ('DyInMetres', dx),
                      ('iScansNegatively', 0), ('jScansPositively', 1)]:
             eccodes.codes_set(gid, k, v)
         eccodes.codes_set_values(gid, np.zeros(nx * ny))
@@ -235,6 +235,24 @@ class ForecastJobTest(unittest.TestCase):
             lambert(lambda a, b: 99.0, t, ISSUED, (0, 2, 1), '', lat1=40.5, lon1=-87.0) for t in TIMES)
         res, _, _ = run(files)
         self.assertTrue(all(v is None or v < 500 for v in res['file']['windKt10']))   # central sector kept
+
+    def test_conus_grid_preferred_and_5km_grid_matched(self):
+        files = build_files()
+        # A coarser (5 km) whole-country grid with 20 m/s everywhere: used instead of the sectors,
+        # and every point still finds a grid point (half a 5 km cell's diagonal is 3.6 km).
+        files[job.ndfd_url('conus', 'VP.001-003', 'wspd')] = b''.join(
+            lambert(lambda a, b: 20.0, t, ISSUED, (0, 2, 1), '', nx=120, ny=130, dx=5079.406) for t in TIMES)
+        res, net, _ = run(files)
+        f = res['file']
+        self.assertEqual(len(f['cells']), 217)
+        self.assertAlmostEqual(reading(f, 0, 1, 'windKt10', 10), 20 * 1.943844, delta=0.1)
+        self.assertNotIn(job.ndfd_url('crgrlake', 'VP.001-003', 'wspd'), net.asked)
+        self.assertIn(job.ndfd_url('crgrlake', 'VP.001-003', 'wdir'), net.asked)   # no CONUS wdir: fallback
+
+    def test_missing_late_gusts_not_a_problem(self):
+        res, _, _ = run(build_files())
+        self.assertFalse(any('wgust' in p for p in res['problems']))
+        self.assertTrue(any('VP.004-007 wspd' in p for p in res['problems']))   # test files have days 1-3 only
 
     def test_water_temperature_reused_for_12_hours(self):
         tgrid = {'time': 't', 'source': 'GLSEA', 'lat0': 41, 'lon0': -88, 'dlat': 1, 'dlon': 1, 'nx': 2, 'ny': 2, 'f': [40, 41, 42, None]}
