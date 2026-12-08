@@ -1,0 +1,8 @@
+{
+  "name": "navcore-forecast",
+  "private": true,
+  "description": "Uploads the NavCore forecast files to Cloudflare R2 (wrangler only).",
+  "devDependencies": {
+    "wrangler": "^4.50.0"
+  }
+}
